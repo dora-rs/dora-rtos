@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-clippy-linux:
+    name: Format, Clippy & Linux Tests (Rust + C99)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Strict C99 compilation checks
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -Wpedantic \
+            -I crates/dora-node-rtos/c/include \
+            -c crates/dora-node-rtos/c/src/dora_rtos.c \
+            -o /tmp/dora_rtos.o
+          cc -std=c99 -Wall -Wextra -Werror -DDORA_RTOS_HOST_SYNTAX_CHECK -fsyntax-only \
+            -I crates/dora-node-rtos/c/include \
+            examples/ok3588-freertos/rtos_app.c
+          rm -f /tmp/dora_rtos.o
+
+      - name: Run full workspace test suite (including C99 parity & cross-process SHM interop)
+        run: cargo test --workspace
+
+  windows:
+    name: Windows Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check and test on Windows
+        run: cargo test --workspace
+
+  no-std-arm64:
+    name: Embedded no_std & ARM64 Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-none,thumbv7em-none-eabihf
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check dora-node-rtos no_std on AArch64 and Cortex-M4F
+        run: |
+          cargo check --manifest-path crates/dora-node-rtos/Cargo.toml --no-default-features --target aarch64-unknown-none
+          cargo check --manifest-path crates/dora-node-rtos/Cargo.toml --no-default-features --target thumbv7em-none-eabihf
