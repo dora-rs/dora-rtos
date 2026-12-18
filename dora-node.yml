@@ -1,0 +1,96 @@
+apiVersion: 2
+name: dora-rtos-bridge-node
+namespace: dora-rs
+description: Generic RTOS bridge node (shm_ring, rpmsg, loopback) for mixed Linux + RTOS deployments.
+runtime: rust
+entrypoint: target/release/dora-rtos-bridge-node
+build: cargo build --release -p dora-rtos-bridge-node
+
+inputs:
+  cmd_vel:
+    description: Velocity command forwarded to RTOS user port.
+    required: false
+  clear_safe_stop:
+    description: Optional trigger clearing a latched RTOS safe-stop.
+    required: false
+
+outputs:
+  odom_state:
+    description: Telemetry struct returned from RTOS user port.
+  rtos_status:
+    description: 21-field RTOS bridge health and watchdog telemetry struct.
+
+config_schema:
+  type: object
+  required: [transport]
+  additionalProperties: false
+  properties:
+    transport:
+      oneOf:
+        - type: object
+          required: [kind, device, map_size]
+          additionalProperties: false
+          properties:
+            kind: { const: shm_ring }
+            device: { type: string, minLength: 1 }
+            map_size: { type: integer, minimum: 128 }
+            map_offset: { type: integer, minimum: 0 }
+            connect_timeout_ms: { type: integer, minimum: 0 }
+        - type: object
+          required: [kind, device]
+          additionalProperties: false
+          properties:
+            kind: { const: rpmsg }
+            device: { type: string, minLength: 1 }
+            max_payload: { type: integer, minimum: 1, maximum: 65535 }
+        - type: object
+          required: [kind]
+          additionalProperties: false
+          properties:
+            kind: { const: loopback }
+            max_payload: { type: integer, minimum: 1, maximum: 65535 }
+    safety:
+      type: object
+      additionalProperties: false
+      properties:
+        crc: { type: boolean }
+        heartbeat_hz: { type: integer, minimum: 0 }
+        heartbeat_refreshes_watchdog: { type: boolean }
+        watchdog_timeout_ms: { type: integer, minimum: 1 }
+        recovery_frames: { type: integer, minimum: 1 }
+        stale_cmd_ms: { type: integer, minimum: 0 }
+        safe_stop_on_exit: { type: boolean }
+        clear_latch_on_start: { type: boolean }
+        poll_interval_us: { type: integer, minimum: 0 }
+        status_hz: { type: integer, minimum: 0 }
+        log_poll_ms: { type: integer, minimum: 0 }
+    status_output:
+      type: string
+      minLength: 1
+    clear_latch_input:
+      type: string
+      minLength: 1
+    inputs:
+      type: array
+      items:
+        type: object
+        required: [dora_id, port_id]
+        additionalProperties: false
+        properties:
+          dora_id: { type: string, minLength: 1 }
+          port_id: { type: integer, minimum: 16, maximum: 65535 }
+          encoding: { enum: [bytes, pod] }
+          packed: { type: boolean }
+          fields: { type: array }
+    outputs:
+      type: array
+      items:
+        type: object
+        required: [dora_id, port_id]
+        additionalProperties: false
+        properties:
+          dora_id: { type: string, minLength: 1 }
+          port_id: { type: integer, minimum: 16, maximum: 65535 }
+          encoding: { enum: [bytes, pod] }
+          packed: { type: boolean }
+          fields: { type: array }

@@ -13,6 +13,13 @@ description = "Daemon-spawnable RTOS bridge node (loopback, shm_ring, rpmsg) for
 name = "dora-rtos-bridge-node"
 path = "src/main.rs"
 
+[features]
+default = []
+# Read BridgeConfig from native per-node `config:` via `DoraNode::user_config_as` (dora-rs/dora#4556).
+dora-native-config = []
+# Report degraded/healthy bridge state via `DoraNode::report_degraded`/`clear_degraded` (dora-rs/dora#4558).
+dora-report-health = []
+
 [dependencies]
 dora-rtos-bridge = { workspace = true }
 dora-node-api = { workspace = true }

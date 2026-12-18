@@ -7,6 +7,10 @@ use crate::wire::{
 
 const NS_PER_MS: u64 = 1_000_000;
 const NS_PER_US: u64 = 1_000;
+/// Maximum allowed downward clock-offset slew (500 ppm = 0.5 ms/s) so a
+/// queued/delayed heartbeat cannot drag `clock_offset_ns` backwards and make
+/// stale commands look fresh again.
+const MAX_CLOCK_DRIFT_DIVISOR: u64 = 2_000;
 
 /// Link operational and safety states tracked autonomously on the RTOS side.
 #[repr(u32)]
@@ -129,6 +133,10 @@ pub enum FrameAction {
     SuppressRecovering,
     SuppressLatched,
     DropStale,
+    /// Dropped because `seq` was duplicate (`delta == 0`) or regressing
+    /// (`delta < 0` in signed 32-bit wrap-around arithmetic) without an
+    /// explicit session reset (`FLAG_RESET_SEQ`). Does NOT refresh watchdog.
+    DropReplay,
     SystemHandled,
 }
 
@@ -147,6 +155,8 @@ pub struct WatchdogFsm {
     recovery_count: u32,
     clock_synced: bool,
     clock_offset_ns: i64,
+    last_clock_sync_ns: u64,
+    last_hb_host_ts_ns: u64,
     has_rx_seq: bool,
     last_rx_seq: u32,
     valid_frames: u32,
@@ -179,6 +189,8 @@ impl WatchdogFsm {
             recovery_count: 0,
             clock_synced: false,
             clock_offset_ns: 0,
+            last_clock_sync_ns: 0,
+            last_hb_host_ts_ns: 0,
             has_rx_seq: false,
             last_rx_seq: 0,
             valid_frames: 0,
@@ -194,11 +206,19 @@ impl WatchdogFsm {
 
     pub fn on_valid_frame(&mut self, hdr: &FrameHeader, now_ns: u64) -> FrameAction {
         self.valid_frames = self.valid_frames.wrapping_add(1);
-        self.track_seq(hdr.seq, (hdr.flags & FLAG_RESET_SEQ) != 0);
+        let reset_seq = (hdr.flags & FLAG_RESET_SEQ) != 0;
 
         if hdr.port_id == PORT_SAFE_STOP {
+            // Safe-stop is ALWAYS honored immediately regardless of sequence number.
+            let _ = self.track_seq(hdr.seq, reset_seq);
             self.on_explicit_safe_stop(now_ns);
             return FrameAction::SystemHandled;
+        }
+
+        if !self.track_seq(hdr.seq, reset_seq) {
+            // Duplicate or regressing sequence number: never deliver and never
+            // refresh the watchdog liveness timer.
+            return FrameAction::DropReplay;
         }
 
         if hdr.port_id < PORT_USER_BASE {
@@ -289,11 +309,56 @@ impl WatchdogFsm {
     }
 
     pub fn on_heartbeat(&mut self, host_ts_ns: u64, local_now_ns: u64) {
-        let diff = (host_ts_ns as i128) - (local_now_ns as i128);
-        self.clock_offset_ns = diff.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        self.clock_synced = true;
+        self.on_heartbeat_with_flags(host_ts_ns, local_now_ns, false);
+    }
 
-        if self.cfg.heartbeat_refreshes_watchdog && !self.safe_stop_latched {
+    /// Process a validated heartbeat frame.
+    ///
+    /// Uses minimum-delay one-way offset filtering (`sample = host_ts_ns - local_now_ns`):
+    /// - A prompt heartbeat increases `sample` (less queueing delay) and updates
+    ///   `clock_offset_ns` upward immediately (strictly tightening staleness checks).
+    /// - A delayed/queued heartbeat lowers `sample` and is slew-limited to at most
+    ///   500 ppm (`elapsed_ns / 2000`) downward drift, preventing a delayed heartbeat
+    ///   from dragging `clock_offset_ns` backwards and making stale commands look fresh.
+    /// - Explicit re-anchoring (`reset_seq`) is only honored while not `Online`
+    ///   (e.g. `Init` or `WatchdogSafeStop` after a host reboot).
+    pub fn on_heartbeat_with_flags(&mut self, host_ts_ns: u64, local_now_ns: u64, reset_seq: bool) {
+        let diff = (host_ts_ns as i128) - (local_now_ns as i128);
+        let sample = diff.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+
+        let reanchor = !self.clock_synced
+            || (reset_seq && matches!(self.state, LinkState::Init | LinkState::WatchdogSafeStop));
+
+        if reanchor {
+            self.clock_offset_ns = sample;
+            self.last_clock_sync_ns = local_now_ns;
+            self.last_hb_host_ts_ns = host_ts_ns;
+            self.clock_synced = true;
+        } else {
+            if host_ts_ns <= self.last_hb_host_ts_ns {
+                // Out-of-order or duplicate heartbeat timestamp: ignore for clock sync
+                // and do not refresh liveness.
+                return;
+            }
+            if sample >= self.clock_offset_ns {
+                self.clock_offset_ns = sample;
+            } else {
+                let elapsed_ns = local_now_ns.saturating_sub(self.last_clock_sync_ns);
+                let max_drop = (elapsed_ns / MAX_CLOCK_DRIFT_DIVISOR) as i128;
+                let floor = (self.clock_offset_ns as i128).saturating_sub(max_drop);
+                self.clock_offset_ns = (sample as i128)
+                    .max(floor)
+                    .clamp(i64::MIN as i128, i64::MAX as i128)
+                    as i64;
+            }
+            self.last_clock_sync_ns = local_now_ns;
+            self.last_hb_host_ts_ns = host_ts_ns;
+        }
+
+        if self.cfg.heartbeat_refreshes_watchdog
+            && !self.safe_stop_latched
+            && !self.is_stale(host_ts_ns, local_now_ns)
+        {
             let _ = self.refresh_liveness(local_now_ns);
         }
     }
@@ -398,16 +463,33 @@ impl WatchdogFsm {
         &self.cfg
     }
 
-    fn track_seq(&mut self, seq: u32, reset_seq: bool) {
-        if reset_seq || !self.has_rx_seq {
+    /// Validate and advance the incoming sequence number using signed 32-bit
+    /// half-space wrap-around arithmetic (`delta = seq.wrapping_sub(last) as i32`).
+    ///
+    /// Returns `true` iff the frame is accepted (`delta > 0`, first frame, or
+    /// explicit `FLAG_RESET_SEQ` session reset). Duplicate (`delta == 0`) and
+    /// regressing/replayed (`delta < 0`) frames increment `seq_gaps`, leave
+    /// `last_rx_seq` unchanged, and return `false`.
+    fn track_seq(&mut self, seq: u32, reset_seq: bool) -> bool {
+        if !self.has_rx_seq {
             self.last_rx_seq = seq;
             self.has_rx_seq = true;
-        } else {
-            if seq != self.last_rx_seq.wrapping_add(1) {
-                self.seq_gaps = self.seq_gaps.wrapping_add(1);
-            }
-            self.last_rx_seq = seq;
+            return true;
         }
+        if reset_seq && (self.state != LinkState::Online || seq != self.last_rx_seq) {
+            self.last_rx_seq = seq;
+            return true;
+        }
+        let delta = seq.wrapping_sub(self.last_rx_seq) as i32;
+        if delta <= 0 {
+            self.seq_gaps = self.seq_gaps.wrapping_add(1);
+            return false;
+        }
+        if delta > 1 {
+            self.seq_gaps = self.seq_gaps.wrapping_add(1);
+        }
+        self.last_rx_seq = seq;
+        true
     }
 
     fn is_stale(&self, frame_ts_ns: u64, local_now_ns: u64) -> bool {
@@ -587,13 +669,15 @@ mod tests {
         assert_eq!(fsm.state(), LinkState::Online);
 
         // Heartbeat and PORT_STATE_REQ at 190ms do NOT prevent 100ms timeout from 120ms
+        let hb_hdr2 = FrameHeader::new(PORT_HEARTBEAT, 4, 16, FLAG_HAS_CRC, 0);
         assert_eq!(
-            fsm.on_valid_frame(&hb_hdr, 190 * MS),
+            fsm.on_valid_frame(&hb_hdr2, 190 * MS),
             FrameAction::SystemHandled
         );
         fsm.on_heartbeat(2_090 * MS, 190 * MS);
+        let req_hdr2 = FrameHeader::new(PORT_STATE_REQ, 5, 0, FLAG_HAS_CRC, 0);
         assert_eq!(
-            fsm.on_valid_frame(&req_hdr, 195 * MS),
+            fsm.on_valid_frame(&req_hdr2, 195 * MS),
             FrameAction::SystemHandled
         );
         assert!(!fsm.tick(220 * MS));
@@ -606,12 +690,14 @@ mod tests {
         assert!(!fsm.tick(250 * MS));
 
         // PORT_STATE_REQ and Heartbeat while in WATCHDOG_SAFE_STOP leave state == WATCHDOG_SAFE_STOP
+        let req_hdr3 = FrameHeader::new(PORT_STATE_REQ, 6, 0, FLAG_HAS_CRC, 0);
         assert_eq!(
-            fsm.on_valid_frame(&req_hdr, 260 * MS),
+            fsm.on_valid_frame(&req_hdr3, 260 * MS),
             FrameAction::SystemHandled
         );
+        let hb_hdr3 = FrameHeader::new(PORT_HEARTBEAT, 7, 16, FLAG_HAS_CRC, 0);
         assert_eq!(
-            fsm.on_valid_frame(&hb_hdr, 265 * MS),
+            fsm.on_valid_frame(&hb_hdr3, 265 * MS),
             FrameAction::SystemHandled
         );
         fsm.on_heartbeat(2_165 * MS, 265 * MS);
@@ -816,18 +902,24 @@ mod tests {
         );
         assert_eq!(fsm.state(), LinkState::Online);
 
-        // Negative clock offset (host_ts_ns < local_now_ns)
-        fsm.on_heartbeat(100 * MS, 1_000 * MS);
-        assert_eq!(fsm.clock_offset_ns(), -900 * MS as i64);
+        // Negative clock offset (host_ts_ns < local_now_ns) on a fresh session
+        let mut neg_fsm = WatchdogFsm::new(WatchdogConfig {
+            timeout_ms: 100,
+            stale_cmd_ms: 20,
+            recovery_frames: 1,
+            heartbeat_refreshes_watchdog: false,
+        });
+        neg_fsm.on_heartbeat(100 * MS, 1_000 * MS);
+        assert_eq!(neg_fsm.clock_offset_ns(), -900 * MS as i64);
         // At local=1_050ms -> est_host=150ms. Frame ts=120ms is 30ms old (> 20ms) -> DropStale
         assert_eq!(
-            fsm.on_valid_frame(&user_hdr(5, 0, 120 * MS), 1_050 * MS),
+            neg_fsm.on_valid_frame(&user_hdr(5, 0, 120 * MS), 1_050 * MS),
             FrameAction::DropStale
         );
-        assert_eq!(fsm.snapshot(0, 0, 0, 0).stale_frames, 2);
+        assert_eq!(neg_fsm.snapshot(0, 0, 0, 0).stale_frames, 1);
         // Fresh frame ts=135ms is 15ms old (<= 20ms) -> DeliverUser
         assert_eq!(
-            fsm.on_valid_frame(&user_hdr(6, 0, 135 * MS), 1_050 * MS),
+            neg_fsm.on_valid_frame(&user_hdr(6, 0, 135 * MS), 1_050 * MS),
             FrameAction::DeliverUser
         );
     }
@@ -994,5 +1086,106 @@ mod tests {
             recovery_frames: 8,
         });
         assert!(fsm.config().heartbeat_refreshes_watchdog);
+    }
+
+    #[test]
+    fn delayed_heartbeat_cannot_resurrect_stale_command() {
+        let mut fsm = WatchdogFsm::new(WatchdogConfig {
+            timeout_ms: 100,
+            stale_cmd_ms: 50,
+            recovery_frames: 1,
+            heartbeat_refreshes_watchdog: false,
+        });
+
+        // Initial prompt heartbeat at t = 10_000 ms (host == local -> offset = 0).
+        fsm.on_heartbeat(10_000 * MS, 10_000 * MS);
+        assert_eq!(fsm.clock_offset_ns(), 0);
+
+        // Fresh command at t = 10_010 ms transitions to Online.
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(1, 0, 10_005 * MS), 10_010 * MS),
+            FrameAction::DeliverUser
+        );
+        assert_eq!(fsm.state(), LinkState::Online);
+
+        // 1-second-old stale command arrives at t = 11_000 ms -> must be dropped.
+        let stale_ts = 10_000 * MS;
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(2, 0, stale_ts), 11_000 * MS),
+            FrameAction::DropStale
+        );
+
+        // A heartbeat that was queued for 1 second (host_ts = 10_001 ms) finally
+        // arrives at local t = 11_001 ms. It must NOT drag clock_offset_ns back
+        // by ~1 second.
+        fsm.on_heartbeat(10_001 * MS, 11_001 * MS);
+        assert!(
+            fsm.clock_offset_ns() >= -(MS as i64),
+            "delayed heartbeat dragged clock offset too far: {}",
+            fsm.clock_offset_ns()
+        );
+
+        // Another 1-second-old stale command right after the delayed heartbeat
+        // must STILL be rejected as DropStale, never DeliverUser.
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(3, 0, stale_ts), 11_002 * MS),
+            FrameAction::DropStale
+        );
+    }
+
+    #[test]
+    fn duplicate_and_regressing_seq_do_not_feed_watchdog_and_wraparound_works() {
+        let mut fsm = WatchdogFsm::new(WatchdogConfig {
+            timeout_ms: 100,
+            stale_cmd_ms: 0,
+            recovery_frames: 1,
+            heartbeat_refreshes_watchdog: false,
+        });
+
+        // First valid command brings link Online at t = 0.
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(10, 0, 0), 0),
+            FrameAction::DeliverUser
+        );
+        assert_eq!(fsm.state(), LinkState::Online);
+
+        // Repeating the exact same seq=10 every 90 ms must NOT feed the 100 ms watchdog.
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(10, 0, 0), 90 * MS),
+            FrameAction::DropReplay
+        );
+        assert!(!fsm.tick(90 * MS));
+
+        // Regressing seq=9 at t = 95 ms must also be dropped without feeding watchdog.
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(9, 0, 0), 95 * MS),
+            FrameAction::DropReplay
+        );
+        // At t = 180 ms (180 ms since last NEW command), watchdog MUST trip!
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(10, 0, 0), 180 * MS),
+            FrameAction::DropReplay
+        );
+        assert!(fsm.tick(180 * MS));
+        assert_eq!(fsm.state(), LinkState::WatchdogSafeStop);
+        assert_eq!(fsm.snapshot(0, 0, 0, 0).watchdog_trips, 1);
+
+        // u32 wrap-around: explicit session reset to u32::MAX, then seq=0 is accepted
+        // cleanly with delta == +1, while regressing back to u32::MAX is DropReplay.
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(u32::MAX, FLAG_RESET_SEQ, 0), 200 * MS),
+            FrameAction::DeliverUser
+        );
+        assert_eq!(fsm.state(), LinkState::Online);
+        let gaps_before = fsm.snapshot(0, 0, 0, 0).seq_gaps;
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(0, 0, 0), 210 * MS),
+            FrameAction::DeliverUser
+        );
+        assert_eq!(fsm.snapshot(0, 0, 0, 0).seq_gaps, gaps_before);
+        assert_eq!(
+            fsm.on_valid_frame(&user_hdr(u32::MAX, 0, 0), 220 * MS),
+            FrameAction::DropReplay
+        );
     }
 }

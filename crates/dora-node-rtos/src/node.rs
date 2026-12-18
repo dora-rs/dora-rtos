@@ -168,30 +168,37 @@ impl<L: RtosLink, const MAX_FRAME: usize> DoraRtosNode<L, MAX_FRAME> {
                         self.watchdog.on_bad_len();
                         continue;
                     };
-                    self.watchdog.on_valid_frame(&hdr, now_ns);
-                    self.watchdog.on_heartbeat(hb.host_ts_ns, now_ns);
-                    let reply = HeartbeatPayload {
-                        host_ts_ns: hb.host_ts_ns,
-                        rtos_ts_ns: now_ns,
-                    };
-                    let _ = self.send_frame_internal(PORT_HEARTBEAT, &reply.to_le_bytes(), now_ns);
+                    if self.watchdog.on_valid_frame(&hdr, now_ns) == FrameAction::SystemHandled {
+                        let reset_seq = (hdr.flags & crate::wire::FLAG_RESET_SEQ) != 0;
+                        self.watchdog
+                            .on_heartbeat_with_flags(hb.host_ts_ns, now_ns, reset_seq);
+                        let reply = HeartbeatPayload {
+                            host_ts_ns: hb.host_ts_ns,
+                            rtos_ts_ns: now_ns,
+                        };
+                        let _ =
+                            self.send_frame_internal(PORT_HEARTBEAT, &reply.to_le_bytes(), now_ns);
+                    }
                 }
                 PORT_WATCHDOG_CFG => {
                     let Ok(cfg) = WatchdogCfgPayload::decode(payload) else {
                         self.watchdog.on_bad_len();
                         continue;
                     };
-                    self.watchdog.on_valid_frame(&hdr, now_ns);
-                    self.watchdog.apply_watchdog_cfg(&cfg);
+                    if self.watchdog.on_valid_frame(&hdr, now_ns) == FrameAction::SystemHandled {
+                        self.watchdog.apply_watchdog_cfg(&cfg);
+                    }
                 }
                 PORT_STATE_REQ => {
                     if !payload.is_empty() {
                         self.watchdog.on_bad_len();
                         continue;
                     }
-                    self.watchdog.on_valid_frame(&hdr, now_ns);
-                    let snap = self.snapshot();
-                    let _ = self.send_frame_internal(PORT_STATE_RSP, &snap.to_le_bytes(), now_ns);
+                    if self.watchdog.on_valid_frame(&hdr, now_ns) == FrameAction::SystemHandled {
+                        let snap = self.snapshot();
+                        let _ =
+                            self.send_frame_internal(PORT_STATE_RSP, &snap.to_le_bytes(), now_ns);
+                    }
                 }
                 PORT_SAFE_STOP => {
                     self.watchdog.on_valid_frame(&hdr, now_ns);

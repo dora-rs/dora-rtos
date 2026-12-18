@@ -1516,6 +1516,106 @@ int main(void) {
     __atomic_store_n(&shm.tx_ctrl->head, 4U, __ATOMIC_RELEASE); /* diff = 5 > slot_count(2) */
     assert(dora_rtos_poll_input(&node, 2000000ULL, &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
     assert(__atomic_load_n(&shm.tx_ctrl->tail, __ATOMIC_RELAXED) == 4U);
+
+    /* Duplicate/regressing seq must NOT deliver or feed watchdog; delayed heartbeat
+     * must NOT drag clock_offset_ns backward to resurrect stale commands. */
+    {
+        dora_rtos_node_t guard_node;
+        assert(dora_rtos_shm_init(&shm, shm_mem, sizeof(shm_mem), 16U, 256U, 1024U, "c-guard") == 0);
+        assert(dora_rtos_node_init(&guard_node, &shm, 100U, 50U, 1U, NULL, NULL) == 0);
+
+        /* Prompt heartbeat at t = 10_000 ms (host == local -> offset = 0) */
+        uint8_t hb[16];
+        memset(hb, 0, sizeof(hb));
+        uint64_t t10 = 10000ULL * 1000000ULL;
+        for (size_t i = 0; i < 8; i++) hb[i] = (uint8_t)((t10 >> (8U * i)) & 0xFFU);
+        uint8_t wire[128];
+        size_t wlen = 0U;
+        dora_rtos_frame_hdr_t hbh = {
+            DORA_RTOS_FRAME_MAGIC, DORA_RTOS_PROTO_VERSION, DORA_RTOS_PORT_HEARTBEAT, 1U, 16U,
+            DORA_RTOS_FLAG_HAS_CRC, t10
+        };
+        assert(dora_rtos_encode_frame(&hbh, hb, wire, sizeof(wire), &wlen) == 0);
+        {
+            uint32_t head = __atomic_load_n(&shm.tx_ctrl->head, __ATOMIC_RELAXED);
+            uint8_t *slot = shm.tx_slots + ((size_t)(head & (shm.tx_slot_count - 1U)) * shm.tx_slot_stride);
+            write_le32(slot, (uint32_t)wlen);
+            memcpy(slot + 4U, wire, wlen);
+            DORA_RTOS_DMB();
+            __atomic_store_n(&shm.tx_ctrl->head, head + 1U, __ATOMIC_RELEASE);
+        }
+        assert(dora_rtos_poll_input(&guard_node, t10, &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+
+        /* Fresh user cmd seq=2 brings Online */
+        const uint8_t p[2] = { 7U, 8U };
+        dora_rtos_frame_hdr_t u1 = {
+            DORA_RTOS_FRAME_MAGIC, DORA_RTOS_PROTO_VERSION, DORA_RTOS_PORT_USER_BASE, 2U, 2U,
+            DORA_RTOS_FLAG_HAS_CRC, t10 + 5000000ULL
+        };
+        assert(dora_rtos_encode_frame(&u1, p, wire, sizeof(wire), &wlen) == 0);
+        {
+            uint32_t head = __atomic_load_n(&shm.tx_ctrl->head, __ATOMIC_RELAXED);
+            uint8_t *slot = shm.tx_slots + ((size_t)(head & (shm.tx_slot_count - 1U)) * shm.tx_slot_stride);
+            write_le32(slot, (uint32_t)wlen);
+            memcpy(slot + 4U, wire, wlen);
+            DORA_RTOS_DMB();
+            __atomic_store_n(&shm.tx_ctrl->head, head + 1U, __ATOMIC_RELEASE);
+        }
+        assert(dora_rtos_poll_input(&guard_node, t10 + 10000000ULL, &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 1);
+        assert(guard_node.state == DORA_RTOS_STATE_ONLINE);
+
+        /* Duplicate seq=2 at +90 ms must NOT deliver and must NOT feed watchdog */
+        dora_rtos_frame_hdr_t dup = {
+            DORA_RTOS_FRAME_MAGIC, DORA_RTOS_PROTO_VERSION, DORA_RTOS_PORT_USER_BASE, 2U, 2U,
+            DORA_RTOS_FLAG_HAS_CRC, t10 + 90000000ULL
+        };
+        assert(dora_rtos_encode_frame(&dup, p, wire, sizeof(wire), &wlen) == 0);
+        {
+            uint32_t head = __atomic_load_n(&shm.tx_ctrl->head, __ATOMIC_RELAXED);
+            uint8_t *slot = shm.tx_slots + ((size_t)(head & (shm.tx_slot_count - 1U)) * shm.tx_slot_stride);
+            write_le32(slot, (uint32_t)wlen);
+            memcpy(slot + 4U, wire, wlen);
+            DORA_RTOS_DMB();
+            __atomic_store_n(&shm.tx_ctrl->head, head + 1U, __ATOMIC_RELEASE);
+        }
+        assert(dora_rtos_poll_input(&guard_node, t10 + 95000000ULL, &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+        assert(dora_rtos_tick(&guard_node, t10 + 120000000ULL, 1ULL, 0U) == true);
+        assert(guard_node.state == DORA_RTOS_STATE_WATCHDOG_SAFE_STOP);
+
+        /* Delayed heartbeat (host_ts = t10 + 1ms arriving at t10 + 1000ms) must NOT resurrect stale cmd */
+        uint64_t delayed_hb_ts = t10 + 1000000ULL;
+        for (size_t i = 0; i < 8; i++) hb[i] = (uint8_t)((delayed_hb_ts >> (8U * i)) & 0xFFU);
+        dora_rtos_frame_hdr_t hbd = {
+            DORA_RTOS_FRAME_MAGIC, DORA_RTOS_PROTO_VERSION, DORA_RTOS_PORT_HEARTBEAT, 3U, 16U,
+            DORA_RTOS_FLAG_HAS_CRC, delayed_hb_ts
+        };
+        assert(dora_rtos_encode_frame(&hbd, hb, wire, sizeof(wire), &wlen) == 0);
+        {
+            uint32_t head = __atomic_load_n(&shm.tx_ctrl->head, __ATOMIC_RELAXED);
+            uint8_t *slot = shm.tx_slots + ((size_t)(head & (shm.tx_slot_count - 1U)) * shm.tx_slot_stride);
+            write_le32(slot, (uint32_t)wlen);
+            memcpy(slot + 4U, wire, wlen);
+            DORA_RTOS_DMB();
+            __atomic_store_n(&shm.tx_ctrl->head, head + 1U, __ATOMIC_RELEASE);
+        }
+        assert(dora_rtos_poll_input(&guard_node, t10 + 1000000000ULL, &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+
+        dora_rtos_frame_hdr_t stale_u = {
+            DORA_RTOS_FRAME_MAGIC, DORA_RTOS_PROTO_VERSION, DORA_RTOS_PORT_USER_BASE, 4U, 2U,
+            DORA_RTOS_FLAG_HAS_CRC, t10
+        };
+        assert(dora_rtos_encode_frame(&stale_u, p, wire, sizeof(wire), &wlen) == 0);
+        {
+            uint32_t head = __atomic_load_n(&shm.tx_ctrl->head, __ATOMIC_RELAXED);
+            uint8_t *slot = shm.tx_slots + ((size_t)(head & (shm.tx_slot_count - 1U)) * shm.tx_slot_stride);
+            write_le32(slot, (uint32_t)wlen);
+            memcpy(slot + 4U, wire, wlen);
+            DORA_RTOS_DMB();
+            __atomic_store_n(&shm.tx_ctrl->head, head + 1U, __ATOMIC_RELEASE);
+        }
+        assert(dora_rtos_poll_input(&guard_node, t10 + 1001000000ULL, &pid, &seq, &ts, out_p, sizeof(out_p), &olen) == 0);
+        assert(guard_node.stale_frames >= 1U);
+    }
     return 0;
 }
 "#;

@@ -5,13 +5,15 @@
 #define DORA_RTOS_NS_PER_MS 1000000ULL
 #define DORA_RTOS_NS_PER_US 1000ULL
 #define DORA_RTOS_SLOT_LEN_BYTES 4U
+#define DORA_RTOS_MAX_CLOCK_DRIFT_DIVISOR 2000ULL
 
 typedef enum {
     FRAME_ACT_DELIVER_USER = 0,
     FRAME_ACT_SUPPRESS_RECOVERING = 1,
     FRAME_ACT_SUPPRESS_LATCHED = 2,
     FRAME_ACT_DROP_STALE = 3,
-    FRAME_ACT_SYSTEM_HANDLED = 4
+    FRAME_ACT_DROP_REPLAY = 4,
+    FRAME_ACT_SYSTEM_HANDLED = 5
 } frame_action_t;
 
 static uint16_t read_le16(const uint8_t *p) {
@@ -263,16 +265,27 @@ static void sync_shm_state(const dora_rtos_node_t *node) {
     }
 }
 
-static void fsm_track_seq(dora_rtos_node_t *node, uint32_t seq, bool reset_seq) {
-    if (reset_seq || !node->has_rx_seq) {
+static bool fsm_track_seq(dora_rtos_node_t *node, uint32_t seq, bool reset_seq) {
+    if (!node->has_rx_seq) {
         node->last_rx_seq = seq;
         node->has_rx_seq = true;
-    } else {
-        if (seq != (uint32_t)(node->last_rx_seq + 1U)) {
-            node->seq_gaps += 1U;
-        }
-        node->last_rx_seq = seq;
+        return true;
     }
+    if (reset_seq && (node->state != DORA_RTOS_STATE_ONLINE || seq != node->last_rx_seq)) {
+        node->last_rx_seq = seq;
+        return true;
+    }
+    uint32_t diff_u = (uint32_t)(seq - node->last_rx_seq);
+    if (diff_u == 0U || (diff_u & 0x80000000U) != 0U) {
+        /* Duplicate (0) or regressing/replayed (< 0 in signed 32-bit wrap space). */
+        node->seq_gaps += 1U;
+        return false;
+    }
+    if (diff_u > 1U) {
+        node->seq_gaps += 1U;
+    }
+    node->last_rx_seq = seq;
+    return true;
 }
 
 static bool fsm_is_stale(const dora_rtos_node_t *node, uint64_t frame_ts_ns, uint64_t local_now_ns) {
@@ -365,11 +378,15 @@ static frame_action_t fsm_on_valid_frame(
 ) {
     bool reset_seq = (hdr->flags & DORA_RTOS_FLAG_RESET_SEQ) != 0U;
     node->valid_frames += 1U;
-    fsm_track_seq(node, hdr->seq, reset_seq);
 
     if (hdr->port_id == DORA_RTOS_PORT_SAFE_STOP) {
+        (void)fsm_track_seq(node, hdr->seq, reset_seq);
         fsm_on_explicit_safe_stop(node, now_ns);
         return FRAME_ACT_SYSTEM_HANDLED;
+    }
+
+    if (!fsm_track_seq(node, hdr->seq, reset_seq)) {
+        return FRAME_ACT_DROP_REPLAY;
     }
 
     if (hdr->port_id < DORA_RTOS_PORT_USER_BASE) {
@@ -390,22 +407,61 @@ static frame_action_t fsm_on_valid_frame(
                                               : FRAME_ACT_SUPPRESS_RECOVERING;
 }
 
-static void fsm_on_heartbeat(dora_rtos_node_t *node, uint64_t host_ts_ns, uint64_t local_now_ns) {
+static void fsm_on_heartbeat(
+    dora_rtos_node_t *node,
+    uint64_t host_ts_ns,
+    uint64_t local_now_ns,
+    bool reset_seq
+) {
+    int64_t sample;
     if (host_ts_ns >= local_now_ns) {
         uint64_t diff = host_ts_ns - local_now_ns;
-        node->clock_offset_ns = (diff > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)diff;
+        sample = (diff > (uint64_t)INT64_MAX) ? INT64_MAX : (int64_t)diff;
     } else {
         uint64_t diff = local_now_ns - host_ts_ns;
-        node->clock_offset_ns = (diff > (uint64_t)INT64_MAX) ? INT64_MIN : -(int64_t)diff;
+        sample = (diff > (uint64_t)INT64_MAX) ? INT64_MIN : -(int64_t)diff;
     }
-    node->clock_synced = true;
+
+    bool reanchor = !node->clock_synced ||
+                    (reset_seq && (node->state == DORA_RTOS_STATE_INIT ||
+                                   node->state == DORA_RTOS_STATE_WATCHDOG_SAFE_STOP));
+    if (reanchor) {
+        node->clock_offset_ns = sample;
+        node->last_clock_sync_ns = local_now_ns;
+        node->last_hb_host_ts_ns = host_ts_ns;
+        node->clock_synced = true;
+    } else {
+        if (host_ts_ns <= node->last_hb_host_ts_ns) {
+            return;
+        }
+        if (sample >= node->clock_offset_ns) {
+            node->clock_offset_ns = sample;
+        } else {
+            uint64_t elapsed_ns = (local_now_ns >= node->last_clock_sync_ns)
+                                      ? (local_now_ns - node->last_clock_sync_ns)
+                                      : 0ULL;
+            uint64_t max_drop = elapsed_ns / DORA_RTOS_MAX_CLOCK_DRIFT_DIVISOR;
+            int64_t floor_val;
+            if (max_drop >= (uint64_t)INT64_MAX ||
+                (node->clock_offset_ns < 0 &&
+                 (uint64_t)(node->clock_offset_ns - INT64_MIN) <= max_drop)) {
+                floor_val = INT64_MIN;
+            } else {
+                floor_val = (int64_t)((uint64_t)node->clock_offset_ns - max_drop);
+            }
+            node->clock_offset_ns = (sample > floor_val) ? sample : floor_val;
+        }
+        node->last_clock_sync_ns = local_now_ns;
+        node->last_hb_host_ts_ns = host_ts_ns;
+    }
 
     if (node->shm != NULL && node->shm->hdr != NULL) {
         shm_write_le64_aligned(&node->shm->hdr->heartbeat_ts_ns, local_now_ns);
         DORA_RTOS_DMB();
     }
 
-    if (node->heartbeat_refreshes_watchdog && !node->safe_stop_latched) {
+    if (node->heartbeat_refreshes_watchdog && !node->safe_stop_latched &&
+        !fsm_is_stale(node, host_ts_ns, local_now_ns)) {
         (void)fsm_refresh_liveness(node, local_now_ns);
     }
 }
@@ -863,15 +919,17 @@ int dora_rtos_poll_input(
                 continue;
             }
             uint64_t host_ts_ns = read_le64(payload + 0U);
-            (void)fsm_on_valid_frame(node, &hdr, now_ns);
-            fsm_on_heartbeat(node, host_ts_ns, now_ns);
+            if (fsm_on_valid_frame(node, &hdr, now_ns) == FRAME_ACT_SYSTEM_HANDLED) {
+                bool reset_seq = (hdr.flags & DORA_RTOS_FLAG_RESET_SEQ) != 0U;
+                fsm_on_heartbeat(node, host_ts_ns, now_ns, reset_seq);
 
-            uint8_t reply[16];
-            write_le64(reply + 0U, host_ts_ns);
-            write_le64(reply + 8U, now_ns);
-            (void)send_frame_internal(
-                node, DORA_RTOS_PORT_HEARTBEAT, reply, (uint16_t)sizeof(reply), now_ns
-            );
+                uint8_t reply[16];
+                write_le64(reply + 0U, host_ts_ns);
+                write_le64(reply + 8U, now_ns);
+                (void)send_frame_internal(
+                    node, DORA_RTOS_PORT_HEARTBEAT, reply, (uint16_t)sizeof(reply), now_ns
+                );
+            }
             break;
         }
 
@@ -885,8 +943,9 @@ int dora_rtos_poll_input(
             cfg.stale_cmd_ms = read_le32(payload + 4U);
             cfg.flags = read_le32(payload + 8U);
             cfg.recovery_frames = read_le32(payload + 12U);
-            (void)fsm_on_valid_frame(node, &hdr, now_ns);
-            fsm_apply_watchdog_cfg(node, &cfg);
+            if (fsm_on_valid_frame(node, &hdr, now_ns) == FRAME_ACT_SYSTEM_HANDLED) {
+                fsm_apply_watchdog_cfg(node, &cfg);
+            }
             break;
         }
 
@@ -895,30 +954,30 @@ int dora_rtos_poll_input(
                 node->bad_len_frames += 1U;
                 continue;
             }
-            (void)fsm_on_valid_frame(node, &hdr, now_ns);
+            if (fsm_on_valid_frame(node, &hdr, now_ns) == FRAME_ACT_SYSTEM_HANDLED) {
+                dora_rtos_state_snapshot_t snap;
+                dora_rtos_get_snapshot(node, &snap);
+                uint8_t snap_bytes[64];
+                write_le32(snap_bytes + 0x00, snap.link_state);
+                write_le32(snap_bytes + 0x04, snap.watchdog_timeout_ms);
+                write_le32(snap_bytes + 0x08, snap.stale_cmd_ms);
+                write_le32(snap_bytes + 0x0C, snap.valid_frames);
+                write_le32(snap_bytes + 0x10, snap.bad_crc_frames);
+                write_le32(snap_bytes + 0x14, snap.seq_gaps);
+                write_le32(snap_bytes + 0x18, snap.stale_frames);
+                write_le32(snap_bytes + 0x1C, snap.watchdog_trips);
+                write_le32(snap_bytes + 0x20, snap.recoveries);
+                write_le32(snap_bytes + 0x24, snap.last_rx_seq);
+                write_le32(snap_bytes + 0x28, snap.last_recovery_us);
+                write_le32(snap_bytes + 0x2C, snap.tick_jitter_max_ns);
+                write_le64(snap_bytes + 0x30, snap.rtos_ticks);
+                write_le32(snap_bytes + 0x38, snap.tx_drops);
+                write_le32(snap_bytes + 0x3C, snap.rx_drops);
 
-            dora_rtos_state_snapshot_t snap;
-            dora_rtos_get_snapshot(node, &snap);
-            uint8_t snap_bytes[64];
-            write_le32(snap_bytes + 0x00, snap.link_state);
-            write_le32(snap_bytes + 0x04, snap.watchdog_timeout_ms);
-            write_le32(snap_bytes + 0x08, snap.stale_cmd_ms);
-            write_le32(snap_bytes + 0x0C, snap.valid_frames);
-            write_le32(snap_bytes + 0x10, snap.bad_crc_frames);
-            write_le32(snap_bytes + 0x14, snap.seq_gaps);
-            write_le32(snap_bytes + 0x18, snap.stale_frames);
-            write_le32(snap_bytes + 0x1C, snap.watchdog_trips);
-            write_le32(snap_bytes + 0x20, snap.recoveries);
-            write_le32(snap_bytes + 0x24, snap.last_rx_seq);
-            write_le32(snap_bytes + 0x28, snap.last_recovery_us);
-            write_le32(snap_bytes + 0x2C, snap.tick_jitter_max_ns);
-            write_le64(snap_bytes + 0x30, snap.rtos_ticks);
-            write_le32(snap_bytes + 0x38, snap.tx_drops);
-            write_le32(snap_bytes + 0x3C, snap.rx_drops);
-
-            (void)send_frame_internal(
-                node, DORA_RTOS_PORT_STATE_RSP, snap_bytes, (uint16_t)sizeof(snap_bytes), now_ns
-            );
+                (void)send_frame_internal(
+                    node, DORA_RTOS_PORT_STATE_RSP, snap_bytes, (uint16_t)sizeof(snap_bytes), now_ns
+                );
+            }
             break;
         }
 

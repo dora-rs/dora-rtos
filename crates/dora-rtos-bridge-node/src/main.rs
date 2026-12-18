@@ -140,6 +140,14 @@ impl<T: RtosTransport> SharedBridge<T> {
         }
     }
 
+    #[cfg(feature = "dora-report-health")]
+    fn degraded_reason(&self) -> Option<&'static str> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.bridge.degraded_reason())
+    }
+
     fn try_send_user_arrow(&self, dora_id: &str, arr: &dyn Array) -> Result<SendOutcome> {
         if self.tx_paused.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
             return Ok(SendOutcome::Halted);
@@ -516,13 +524,26 @@ fn execute_clean_shutdown<T: RtosTransport>(
 fn main() -> Result<()> {
     tracing_subscriber::fmt::try_init().ok();
 
+    let (mut node, mut events) =
+        DoraNode::init_from_env().map_err(|e| eyre!("DoraNode init: {e}"))?;
+
+    #[cfg(feature = "dora-native-config")]
+    let cfg = if let Some(cfg) = node
+        .user_config_as::<BridgeConfig>()
+        .map_err(|e| eyre!("parsing node.config: {e}"))?
+    {
+        cfg.validate().context("validating node.config")?;
+        tracing::info!("loaded RTOS bridge configuration from native node.config");
+        cfg
+    } else {
+        load_config_from_env()?
+    };
+    #[cfg(not(feature = "dora-native-config"))]
     let cfg = load_config_from_env()?;
+
     let transport = open_transport(&cfg).context("opening RTOS transport")?;
     let bridge = RtosBridge::new(cfg, transport).context("initializing RtosBridge")?;
     let shared = Arc::new(SharedBridge::new(bridge));
-
-    let (mut node, mut events) =
-        DoraNode::init_from_env().map_err(|e| eyre!("DoraNode init: {e}"))?;
 
     let (tx, rx) = flume::bounded::<(DataId, ArrayRef)>(READER_CHANNEL_CAPACITY);
     let reader_handle = std::thread::Builder::new()
@@ -536,6 +557,8 @@ fn main() -> Result<()> {
     let mut send_failure: Option<eyre::Error> = None;
     let mut woken_frame = None;
     let mut tx_warn_limiter = RateLimitedWarn::new(TRANSIENT_WARN_INTERVAL);
+    #[cfg(feature = "dora-report-health")]
+    let mut last_degraded_reason: Option<&'static str> = None;
 
     'run: loop {
         for (id, arr) in frames_for_pass(woken_frame.take(), &rx) {
@@ -543,6 +566,30 @@ fn main() -> Result<()> {
                 tracing::error!("send_output failed, shutting down: {e}");
                 send_failure = Some(eyre!("send_output: {e}"));
                 break 'run;
+            }
+        }
+
+        #[cfg(feature = "dora-report-health")]
+        {
+            let current_degraded = shared.degraded_reason();
+            if current_degraded != last_degraded_reason {
+                let report_res = match current_degraded {
+                    Some(reason) => node.report_degraded(reason),
+                    None => node.clear_degraded(),
+                };
+                match report_res {
+                    Ok(()) => {
+                        tracing::info!(
+                            degraded = current_degraded.is_some(),
+                            reason = ?current_degraded,
+                            "reported node health to dora daemon"
+                        );
+                        last_degraded_reason = current_degraded;
+                    }
+                    Err(err) => {
+                        tracing::debug!("report_health not supported or failed: {err:#}");
+                    }
+                }
             }
         }
 

@@ -334,6 +334,19 @@ impl<T: RtosTransport> RtosBridge<T> {
         &self.last_meta
     }
 
+    /// Returns a human-readable degraded reason when the RTOS peer is offline
+    /// or currently in `WATCHDOG_SAFE_STOP` (`link_state == 2`), or `None` when
+    /// the peer is healthy/online.
+    pub fn degraded_reason(&self) -> Option<&'static str> {
+        if !self.is_peer_live() {
+            return Some("RTOS peer offline");
+        }
+        if self.has_snapshot && self.last_snapshot.link_state == 2 {
+            return Some("RTOS watchdog safe-stop");
+        }
+        None
+    }
+
     fn host_now_ns(&self) -> u64 {
         let elapsed = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         // Offset by 1 s so valid host timestamps are always non-zero (0 disables stale checks).

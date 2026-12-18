@@ -212,6 +212,8 @@ typedef struct {
     uint64_t trip_ts_ns;
     uint32_t recovery_count;
     int64_t clock_offset_ns;
+    uint64_t last_clock_sync_ns;
+    uint64_t last_hb_host_ts_ns;
     uint32_t last_rx_seq;
     uint32_t tx_seq;
     uint32_t valid_frames;
